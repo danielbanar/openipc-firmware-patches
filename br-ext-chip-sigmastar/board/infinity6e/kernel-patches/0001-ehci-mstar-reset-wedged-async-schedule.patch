@@ -1,43 +1,21 @@
 ehci-mstar: reset the controller when its async schedule wedges
 
-The async schedule can stop advancing (CMD_IAAD stays set) after USB
-transaction errors; only a controller reset recovers it. Detect it in
-ehci_iaa_watchdog, confirm it for 5 s in ehci_monitor_thread and reset
-the controller.
+The async schedule can stop advancing after USB transaction errors; only
+a controller reset recovers it. ehci_monitor_thread checks every 100 ms
+whether ASYNCLISTADDR has stopped moving and resets the controller after
+1 s of it.
 
 ehci_hcd.mstar_force_fs=1 makes the next enumeration use full speed.
 
---- a/drivers/usb/host/ehci-timer.c
-+++ b/drivers/usb/host/ehci-timer.c
-@@ -373,6 +373,19 @@
- 		COUNT(ehci->stats.lost_iaa);
- 		ehci_writel(ehci, STS_IAA, &ehci->regs->status);
- 	}
-+#if (MP_USB_MSTAR==1)
-+	/*
-+	 * SigmaStar: the doorbell was never answered (CMD_IAAD still set).
-+	 * This also happens briefly while a device fails enumeration, which
-+	 * the hub driver recovers with a port reset, so only mark it: the
-+	 * ehci_monitor thread checks that it lasts before resetting.
-+	 */
-+	else if (!ehci_monitor_status && !ehci_wedge_suspect) {
-+		ehci_wedge_hcd = usb_get_hcd(ehci_to_hcd(ehci));
-+		smp_wmb();
-+		ehci_wedge_suspect = 1;
-+	}
-+#endif
- 
- 	ehci_dbg(ehci, "IAA watchdog: status %x cmd %x\n", status, cmd);
- 	end_iaa_cycle(ehci);
 --- a/drivers/usb/host/ehci-hcd.c
 +++ b/drivers/usb/host/ehci-hcd.c
 @@ -129,10 +129,20 @@
  struct usb_hcd  *ehci_mstar_hcd;
  struct platform_device *ehci_hcd_mstar_platform_dev;
  int vbus_gpio = -1;
-+/* set by ehci_iaa_watchdog, confirmed or dismissed by ehci_monitor_thread */
-+static int ehci_wedge_suspect;
-+static struct usb_hcd *ehci_wedge_hcd;	/* holds a reference while suspect */
++/* the running controller, checked by ehci_monitor_thread */
++static DEFINE_MUTEX(ehci_watch_lock);
++static struct usb_hcd *ehci_watch_hcd;
  #endif
  
  module_param (ignore_oc, bool, S_IRUGO);
@@ -52,7 +30,33 @@ ehci_hcd.mstar_force_fs=1 makes the next enumeration use full speed.
  #if MP_USB_MSTAR
  #define STS_ERR_RXACTIVE (1<<6)
  #endif
-@@ -921,7 +931,8 @@
+@@ -506,6 +516,13 @@
+ 
+ 	ehci_dbg (ehci, "stop\n");
+ 
++#if (MP_USB_MSTAR==1)
++	mutex_lock(&ehci_watch_lock);
++	if (ehci_watch_hcd == hcd)
++		ehci_watch_hcd = NULL;
++	mutex_unlock(&ehci_watch_lock);
++#endif
++
+ 	/* no more interrupts ... */
+ 
+ 	spin_lock_irq(&ehci->lock);
+@@ -744,6 +761,11 @@
+ 	create_debug_files(ehci);
+ 	create_sysfs_files(ehci);
+ 
++#if (MP_USB_MSTAR==1)
++	mutex_lock(&ehci_watch_lock);
++	ehci_watch_hcd = hcd;
++	mutex_unlock(&ehci_watch_lock);
++#endif
+ 	return 0;
+ }
+ 
+@@ -921,7 +943,8 @@
          #if _USB_VBUS_RESET_PATCH
          if (ehci_hcd_mstar_platform_dev)
              vbus_gpio = vbus_gpio_of_parse_and_map(ehci_hcd_mstar_platform_dev->dev.of_node);
@@ -62,54 +66,77 @@ ehci_hcd.mstar_force_fs=1 makes the next enumeration use full speed.
          #endif
      }
      #endif
-@@ -1515,18 +1526,57 @@
+@@ -1515,30 +1538,99 @@
  #endif
  
  #if (MP_USB_MSTAR==1)
 +/*
-+ * A lost IAA is a wedge only if it lasts: doorbell still unanswered, the
-+ * device connected and enabled (a failing enumeration disables the port),
-+ * and the async schedule not moving, for 5 s.
++ * The wedge: the controller runs with the async schedule on, QHs linked and
++ * the device connected, but stops walking the QH list, so ASYNCLISTADDR
++ * never moves. A working schedule moves it within microseconds; reset when
++ * it has stood on the same QH for EHCI_MSTAR_STUCK_POLLS polls in a row.
 + */
-+static int ehci_mstar_wedged(struct usb_hcd *hcd)
++#define EHCI_MSTAR_STUCK_POLLS	10	/* x 100 ms */
++
++static bool ehci_mstar_async_stuck(struct ehci_hcd *ehci, u32 *async)
 +{
-+	struct ehci_hcd *ehci = hcd_to_ehci(hcd);
-+	u32 async = ehci_readl(ehci, &ehci->regs->async_next);
-+	u32 port;
++	unsigned long flags;
++	bool linked;
++	u32 a, port;
 +	int i;
 +
-+	for (i = 0; i < 50; i++) {
-+		msleep(100);
-+		port = ehci_readl(ehci, &ehci->regs->port_status[0]);
-+		if (!(ehci_readl(ehci, &ehci->regs->command) & CMD_IAAD) ||
-+		    (port & (PORT_CONNECT | PORT_PE)) != (PORT_CONNECT | PORT_PE) ||
-+		    ehci_readl(ehci, &ehci->regs->async_next) != async)
-+			return 0;
++	spin_lock_irqsave(&ehci->lock, flags);
++	linked = ehci->async->qh_next.qh != NULL;
++	spin_unlock_irqrestore(&ehci->lock, flags);
++	if (!linked)
++		return false;
++	if ((ehci_readl(ehci, &ehci->regs->status) & (STS_ASS | STS_HALT)) != STS_ASS)
++		return false;
++	port = ehci_readl(ehci, &ehci->regs->port_status[0]);
++	if ((port & (PORT_CONNECT | PORT_PE | PORT_SUSPEND)) != (PORT_CONNECT | PORT_PE))
++		return false;
++
++	a = ehci_readl(ehci, &ehci->regs->async_next);
++	for (i = 0; i < 500; i++) {	/* about 1 ms */
++		udelay(2);
++		if (ehci_readl(ehci, &ehci->regs->async_next) != a)
++			return false;
 +	}
-+	return 1;
++	*async = a;
++	return true;
 +}
 +
  static int ehci_monitor_thread(void *data)
  {
++	struct usb_hcd *stuck_hcd = NULL;
++	u32 stuck_async = 0, async;
++	int stuck = 0;
++
  	printk(KERN_INFO "ehci monitor start running\n");
  	while(1)
  	{
-+		if (ehci_wedge_suspect) {
-+			struct usb_hcd *hcd;
-+
-+			smp_rmb();
-+			hcd = ehci_wedge_hcd;
-+			if (!ehci_monitor_status && ehci_mstar_wedged(hcd)) {
++		mutex_lock(&ehci_watch_lock);
++		if (ehci_watch_hcd && !ehci_monitor_status &&
++		    ehci_mstar_async_stuck(hcd_to_ehci(ehci_watch_hcd), &async)) {
++			if (ehci_watch_hcd != stuck_hcd || async != stuck_async) {
++				stuck_hcd = ehci_watch_hcd;
++				stuck_async = async;
++				stuck = 0;
++			}
++			if (++stuck >= EHCI_MSTAR_STUCK_POLLS) {
 +				printk(KERN_EMERG "ehci_monitor: async schedule stuck\n");
-+				ehci_mstar_hcd = hcd;
++				ehci_mstar_hcd = ehci_watch_hcd;
 +				ehci_hcd_mstar_platform_dev = container_of(
-+					hcd->self.controller,
++					ehci_watch_hcd->self.controller,
 +					struct platform_device, dev);
 +				ehci_monitor_status = 1;
++				stuck = 0;
 +			}
-+			ehci_wedge_suspect = 0;
-+			usb_put_hcd(hcd);
++		} else {
++			stuck = 0;
 +		}
++		mutex_unlock(&ehci_watch_lock);
++
  		if (ehci_monitor_status) {
  			#if _USB_VBUS_RESET_PATCH
 -			gpio_direction_output(vbus_gpio, 1);
@@ -117,13 +144,30 @@ ehci_hcd.mstar_force_fs=1 makes the next enumeration use full speed.
 +				gpio_direction_output(vbus_gpio, 1);
  			#endif
 -			ehci_monitor_status = 0;
- 			if (ehci_mstar_hcd) {
+-			if (ehci_mstar_hcd) {
 -				printk(KERN_EMERG "ERR_INT_SOF_RXACTIVE occur\n");
-+				printk(KERN_EMERG "ehci_monitor: resetting controller\n");
- 				usb_remove_hcd(ehci_mstar_hcd);
- 				usb_put_hcd(ehci_mstar_hcd);
+-				usb_remove_hcd(ehci_mstar_hcd);
+-				usb_put_hcd(ehci_mstar_hcd);
++			if (ehci_mstar_hcd && ehci_hcd_mstar_platform_dev) {
++				struct platform_device *pdev = ehci_hcd_mstar_platform_dev;
  
-@@ -1539,6 +1589,9 @@
+-				if (ehci_hcd_mstar_platform_dev)
+-				{
+-					ehci_hcd_mstar_drv_probe(ehci_hcd_mstar_platform_dev);
++				/*
++				 * Serialise with a sysfs unbind/bind of the controller,
++				 * and skip the reset if one already replaced this hcd.
++				 */
++				device_lock(&pdev->dev);
++				if (platform_get_drvdata(pdev) == ehci_mstar_hcd) {
++					printk(KERN_EMERG "ehci_monitor: resetting controller\n");
++					usb_remove_hcd(ehci_mstar_hcd);
++					usb_put_hcd(ehci_mstar_hcd);
++					ehci_hcd_mstar_drv_probe(pdev);
+ 				}
+-				else
+-					printk(KERN_EMERG "ehci_hcd_mstar_platform_dev null\n");
++				device_unlock(&pdev->dev);
  			} else {
  				printk(KERN_EMERG "ehci_mstar_hcd null\n");
  			}
