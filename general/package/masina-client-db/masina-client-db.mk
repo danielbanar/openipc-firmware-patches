@@ -6,7 +6,7 @@
 
 MASINA_CLIENT_DB_SITE = https://github.com/danielbanar/masina-client.git
 MASINA_CLIENT_DB_SITE_METHOD = git
-MASINA_CLIENT_DB_VERSION = alink-ladder-link-only 
+MASINA_CLIENT_DB_VERSION = master
 
 define MASINA_CLIENT_DB_BUILD_CMDS
 	$(MAKE) CC="$(TARGET_CC)" CXX="$(TARGET_CXX)" OUTPUT=$(@D) -C $(@D)
