@@ -1,0 +1,29 @@
+#!/bin/sh
+# Switch the USB port between high speed (480 Mbit/s, default) and full
+# speed (12 Mbit/s, more robust).
+# Lasts until reboot; to boot at full speed add ehci_hcd.mstar_force_fs=1
+# to bootargs.
+
+P=/sys/module/ehci_hcd/parameters/mstar_force_fs
+D=/sys/bus/platform/drivers/Sstar-ehci-1
+
+[ -w $P ] || { echo "this kernel has no ehci_hcd.mstar_force_fs"; exit 1; }
+
+case "${1:-status}" in
+status)
+	s=$(cat /sys/bus/usb/devices/1-1/speed 2>/dev/null)
+	echo "usb link: ${s:-not connected}${s:+ Mbit/s}"
+	grep -q Y $P && echo "next enumeration: full speed" || echo "next enumeration: high speed"
+	;;
+high|full)
+	[ "$1" = full ] && echo 1 > $P || echo 0 > $P
+	# Re-initialise the controller so the device enumerates again.
+	echo soc:Sstar-ehci-1 > $D/unbind
+	sleep 1
+	echo soc:Sstar-ehci-1 > $D/bind
+	;;
+*)
+	echo "usage: $0 [status|high|full]"
+	exit 1
+	;;
+esac
