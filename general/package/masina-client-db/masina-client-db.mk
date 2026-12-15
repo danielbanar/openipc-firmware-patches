@@ -6,7 +6,7 @@
 
 MASINA_CLIENT_DB_SITE = https://github.com/danielbanar/masina-client.git
 MASINA_CLIENT_DB_SITE_METHOD = git
-MASINA_CLIENT_DB_VERSION = master
+MASINA_CLIENT_DB_VERSION = stable
 
 define MASINA_CLIENT_DB_BUILD_CMDS
 	$(MAKE) CC="$(TARGET_CC)" CXX="$(TARGET_CXX)" OUTPUT=$(@D) -C $(@D)
@@ -22,6 +22,7 @@ define MASINA_CLIENT_DB_INSTALL_TARGET_CMDS
 
 	$(INSTALL) -m 755 -d $(TARGET_DIR)/etc
 	$(INSTALL) -m 644 -t $(TARGET_DIR)/etc $(@D)/masina.conf
+	$(INSTALL) -m 644 -t $(TARGET_DIR)/etc $(@D)/alink_presets.conf
 
 	$(INSTALL) -m 755 -d $(TARGET_DIR)/etc/init.d
 	$(INSTALL) -m 755 -t $(TARGET_DIR)/etc/init.d $(@D)/S90masinaclient
