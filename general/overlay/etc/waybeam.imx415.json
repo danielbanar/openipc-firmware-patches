@@ -53,7 +53,7 @@
     "enabled": true,
     "server": "udp://10.10.10.250:2222",
     "streamMode": "rtp",
-    "maxPayloadSize": 1372,
+    "maxPayloadSize": 1340,
     "connectedUdp": true,
     "allowUnixEncoderStall": false,
     "audioPort": 2221,
