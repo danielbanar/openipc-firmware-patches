@@ -1,0 +1,69 @@
+#!/bin/sh
+#
+# Direct link to the ground station (network interface p2p0). U-Boot environment:
+#   p2p_key      the link key, the same on both ends (p2plink -g)
+#   p2p_server   meeting server, HOST or HOST:PORT (default port 5320)
+#   p2p_address  our address in the link, e.g. 10.0.0.10/24
+#   p2p_protect  none (default), tamper (readable, but can't be changed or faked) or encrypt
+#   p2p_iface    only use this network interface, e.g. usb0 (default: the default route)
+
+DAEMON=/usr/bin/p2plink
+PIDFILE=/var/run/p2plink.pid
+KEYFILE=/tmp/p2plink.key
+
+env() {
+	fw_printenv -n "$1" 2>/dev/null
+}
+
+fail() {
+	echo "p2plink: $1"
+	logger -t p2plink "$1"
+	exit 1
+}
+
+start() {
+	key=$(env p2p_key)
+	[ -n "$key" ] || exit 0
+
+	server=$(env p2p_server)
+	address=$(env p2p_address)
+	iface=$(env p2p_iface)
+	[ -n "$server" ] && [ -n "$address" ] || fail "p2p_server and p2p_address must be set too"
+
+	mode=$(env p2p_protect)
+	case "$mode" in
+		"") mode=none ;;
+		encrypt|tamper|none) ;;
+		*) fail "p2p_protect must be encrypt, tamper or none" ;;
+	esac
+
+	(umask 077; echo "$key" >"$KEYFILE")
+	set -- -L -K "$KEYFILE" -S "$server" -t "$address" -m "$mode"
+	[ -n "$iface" ] && set -- "$@" -i "$iface"
+
+	echo "Starting p2plink"
+	start-stop-daemon -b -m -S -q -p "$PIDFILE" -x "$DAEMON" -- "$@"
+}
+
+stop() {
+	echo "Stopping p2plink"
+	start-stop-daemon -K -q -p "$PIDFILE"
+	rm -f "$PIDFILE"
+}
+
+case "$1" in
+	start|stop)
+		"$1"
+		;;
+
+	restart)
+		stop
+		sleep 1
+		start
+		;;
+
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac

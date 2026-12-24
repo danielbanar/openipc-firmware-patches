@@ -1,0 +1,11 @@
+config BR2_PACKAGE_P2PLINK
+	bool "p2plink"
+	help
+	  Direct UDP link to one other machine when both are behind NAT, as a
+	  network interface (p2p0). An alternative to WireGuard through a
+	  VPS: the server only introduces the two ends, and relays when they
+	  can't connect directly.
+
+	  Needs CONFIG_TUN in the kernel. Does nothing until p2p_key,
+	  p2p_server and p2p_address are set in the U-Boot environment.
+	  https://github.com/danielbanar/p2p-link
